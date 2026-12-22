@@ -1,0 +1,132 @@
+# Server Script: DocType Event | Delivery Note | After Submit
+# Naam: "DN to Salesforce - Submit"  (v1 backup: "DN to Salesforce - Submit (backup 15 Dec 2026 v1)", disabled)
+# v2 (Dec 2026): DN ki har item row ka alag Salesforce Dispatch (alag item / batch / rate).
+#   - payload me items[] jata hai (row-wise qty, rate, batch_no, Sales Order).
+#   - Purane top-level fields (total_qty, item_code, rate, fg_batch_no) bhi jaate hain, isliye
+#     purani Apex (sirf ek Dispatch) ke saath bhi bina error chalega.
+#   - Salesforce se aayi har row ki Dispatch Id / No Delivery Note Item par likhi jati hai;
+#     header par pehli row wali (pehle jaisa).
+# Switches: Salesforce Settings -> Sync Enabled, Only DN with Remark (test mode: marker Remarks ya Instructions me)
+# Poora code try ke andar hai: Salesforce side kuch bhi fail ho, DN submit nahi rukta.
+# Is event par DN to Salesforce ki sirf yahi ek script enabled rakhein, warna Salesforce me do baar jayega.
+
+try:
+    settings = frappe.get_doc("Salesforce Settings")
+    marker = (settings.only_dn_with_remark or "").strip()
+    marker_text = (doc.remarks or "") + " " + (doc.get("instructions") or "")
+    run_sync = bool(settings.sync_enabled) and (not marker or marker in marker_text)
+
+    if run_sync:
+        first_item = doc.items[0] if doc.items else None
+
+        # Har row ke Sales Order ka Salesforce SO id / no (ek SO ek hi baar padhte hain)
+        so_cache = {}
+        so_name = None
+        items = []
+        for it in doc.items:
+            it_so_id = None
+            it_so_no = None
+            if it.against_sales_order:
+                if not so_name:
+                    so_name = it.against_sales_order
+                if it.against_sales_order not in so_cache:
+                    so_cache[it.against_sales_order] = frappe.db.get_value(
+                        "Sales Order", it.against_sales_order,
+                        ["custom_salesforce_so_id", "custom_salesforce_so_no"], as_dict=True) or {}
+                v = so_cache[it.against_sales_order]
+                it_so_id = v.get("custom_salesforce_so_id")
+                it_so_no = v.get("custom_salesforce_so_no")
+            items.append({
+                "idx": it.idx,
+                "row_name": it.name,
+                "item_code": it.item_code,
+                "qty": it.qty,
+                "rate": it.rate,
+                "fg_batch_no": it.batch_no or doc.get("custom_fg_batch_no"),
+                "salesforce_so_id": it_so_id,
+                "salesforce_so_no": it_so_no,
+                "salesforce_dispatch_id": it.get("custom_salesforce_dispatch_id"),
+            })
+
+        # Header SO: pehli SO-linked row ka (jin rows ka SO nahi, unke liye Salesforce yahi use karta hai)
+        sf_so_id = None
+        sf_so_no = doc.get("custom_salesforce_so_no")
+        if so_name:
+            sf_so_id = so_cache[so_name].get("custom_salesforce_so_id")
+            sf_so_no = so_cache[so_name].get("custom_salesforce_so_no") or sf_so_no
+
+        payload = {
+            "dn_no": doc.name,
+            "docstatus": doc.docstatus,
+            "posting_date": str(doc.posting_date),
+            "customer": doc.customer_name or doc.customer,
+            "salesforce_so_id": sf_so_id,
+            "salesforce_so_no": sf_so_no,
+            "salesforce_dispatch_id": doc.get("custom_salesforce_dispatch_id"),
+            "amended_from": doc.amended_from,
+            "total_qty": doc.total_qty,
+            "item_code": first_item.item_code if first_item else None,
+            "rate": first_item.rate if first_item else None,
+            "vehicle_no": doc.vehicle_no,
+            "lr_no": doc.lr_no,
+            "lr_date": str(doc.lr_date) if doc.lr_date else None,
+            "transporter_name": doc.transporter_name,
+            "challan_invoice_no": doc.get("custom_challaninvoice_no") or doc.get("custom_challan_invoice_no"),
+            "fg_batch_no": doc.get("custom_fg_batch_no") or (first_item.batch_no if first_item else None),
+            "dispatch_location": doc.get("custom_dispatch_location"),
+            "items": items,
+        }
+
+        # 1. Salesforce token (Client Credentials)
+        token = frappe.make_post_request(
+            settings.instance_url.rstrip("/") + "/services/oauth2/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": settings.client_id,
+                "client_secret": settings.get_password("client_secret", raise_exception=False),
+            },
+        )
+        base = (token.get("instance_url") or settings.instance_url).rstrip("/")
+
+        # 2. Dispatch create / update (har row ka ek)
+        res = frappe.make_post_request(
+            base + "/services/apexrest/erpnext/dispatch",
+            headers={
+                "Authorization": "Bearer " + token.get("access_token"),
+                "Content-Type": "application/json",
+            },
+            data=json.dumps(payload),
+        )
+
+        if res and res.get("success"):
+            if doc.docstatus == 1 and res.get("dispatchId"):
+                # Header: pehli row ka Dispatch (purane reports / manual button ke liye)
+                frappe.db.set_value(
+                    "Delivery Note", doc.name,
+                    {
+                        "custom_salesforce_dispatch_id": res.get("dispatchId"),
+                        "custom_salesforce_dispatch_no": res.get("dispatchNo"),
+                    },
+                    update_modified=False,
+                )
+                # Har row: apna Dispatch (nayi Apex "lines" bhejti hai; purani nahi)
+                row_by_idx = {}
+                for it in doc.items:
+                    row_by_idx[it.idx] = it.name
+                for line in (res.get("lines") or []):
+                    row_name = row_by_idx.get(line.get("idx"))
+                    if row_name and line.get("dispatchId"):
+                        frappe.db.set_value(
+                            "Delivery Note Item", row_name,
+                            {
+                                "custom_salesforce_dispatch_id": line.get("dispatchId"),
+                                "custom_salesforce_dispatch_no": line.get("dispatchNo"),
+                            },
+                            update_modified=False,
+                        )
+        else:
+            frappe.log_error(title="SF Dispatch sync failed: " + doc.name,
+                             message=str(res))
+except Exception as e:
+    # DN submit ko mat roko, sirf error log karo
+    frappe.log_error(title="SF Dispatch sync error: " + doc.name, message=str(e))
