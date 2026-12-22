@@ -1,0 +1,137 @@
+# Server Script: API | method: calco_dn_send_to_salesforce
+# Naam: "DN to Salesforce - Manual Send (API)"  (v1 backup: "... (backup 15 Dec 2026 v1)", disabled)
+# Manual "Send to Salesforce" button (Delivery Note). Auto sync (DN to Salesforce - Submit) fail/skip hua ho tab use karein.
+# v2: har item row ka alag Dispatch. Duplicate guard: har row par Dispatch Id pehle se ho to dobara nahi bhejta.
+#     Purana (v1) DN jisme sirf header par Dispatch Id hai: dobara bhejne par pehli row usi Dispatch se judti hai,
+#     baaki rows ke naye Dispatch bante hain.
+# Payload/token code "DN to Salesforce - Submit" se copy hai - wahan change karein to yahan bhi karein.
+
+dn_name = frappe.form_dict.get("dn")
+if not dn_name:
+    frappe.throw("Delivery Note missing")
+doc = frappe.get_doc("Delivery Note", dn_name)
+doc.check_permission("submit")  # frappe.has_permission safe_exec me available nahi hai
+if doc.docstatus != 1:
+    frappe.throw("Only a submitted Delivery Note can be sent to Salesforce")
+
+existing = frappe.db.get_value("Delivery Note", dn_name, ["custom_salesforce_dispatch_id", "custom_salesforce_dispatch_no"], as_dict=True)
+rows_pending = 0
+for it in doc.items:
+    if not it.get("custom_salesforce_dispatch_id"):
+        rows_pending += 1
+
+if existing and existing.custom_salesforce_dispatch_id and rows_pending == 0:
+    frappe.response["message"] = {"status": "already", "dispatch_id": existing.custom_salesforce_dispatch_id, "dispatch_no": existing.custom_salesforce_dispatch_no}
+else:
+    settings = frappe.get_doc("Salesforce Settings")
+    if not settings.sync_enabled:
+        frappe.throw("Sync is disabled in Salesforce Settings")
+    if True:
+        first_item = doc.items[0] if doc.items else None
+
+        so_cache = {}
+        so_name = None
+        items = []
+        for it in doc.items:
+            it_so_id = None
+            it_so_no = None
+            if it.against_sales_order:
+                if not so_name:
+                    so_name = it.against_sales_order
+                if it.against_sales_order not in so_cache:
+                    so_cache[it.against_sales_order] = frappe.db.get_value(
+                        "Sales Order", it.against_sales_order,
+                        ["custom_salesforce_so_id", "custom_salesforce_so_no"], as_dict=True) or {}
+                v = so_cache[it.against_sales_order]
+                it_so_id = v.get("custom_salesforce_so_id")
+                it_so_no = v.get("custom_salesforce_so_no")
+            items.append({
+                "idx": it.idx,
+                "row_name": it.name,
+                "item_code": it.item_code,
+                "qty": it.qty,
+                "rate": it.rate,
+                "fg_batch_no": it.batch_no or doc.get("custom_fg_batch_no"),
+                "salesforce_so_id": it_so_id,
+                "salesforce_so_no": it_so_no,
+                "salesforce_dispatch_id": it.get("custom_salesforce_dispatch_id"),
+            })
+
+        sf_so_id = None
+        sf_so_no = doc.get("custom_salesforce_so_no")
+        if so_name:
+            sf_so_id = so_cache[so_name].get("custom_salesforce_so_id")
+            sf_so_no = so_cache[so_name].get("custom_salesforce_so_no") or sf_so_no
+
+        payload = {
+            "dn_no": doc.name,
+            "docstatus": doc.docstatus,
+            "posting_date": str(doc.posting_date),
+            "customer": doc.customer_name or doc.customer,
+            "salesforce_so_id": sf_so_id,
+            "salesforce_so_no": sf_so_no,
+            "salesforce_dispatch_id": doc.get("custom_salesforce_dispatch_id"),
+            "amended_from": doc.amended_from,
+            "total_qty": doc.total_qty,
+            "item_code": first_item.item_code if first_item else None,
+            "rate": first_item.rate if first_item else None,
+            "vehicle_no": doc.vehicle_no,
+            "lr_no": doc.lr_no,
+            "lr_date": str(doc.lr_date) if doc.lr_date else None,
+            "transporter_name": doc.transporter_name,
+            "challan_invoice_no": doc.get("custom_challaninvoice_no") or doc.get("custom_challan_invoice_no"),
+            "fg_batch_no": doc.get("custom_fg_batch_no") or (first_item.batch_no if first_item else None),
+            "dispatch_location": doc.get("custom_dispatch_location"),
+            "items": items,
+        }
+
+        # 1. Salesforce token (Client Credentials)
+        token = frappe.make_post_request(
+            settings.instance_url.rstrip("/") + "/services/oauth2/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": settings.client_id,
+                "client_secret": settings.get_password("client_secret", raise_exception=False),
+            },
+        )
+        base = (token.get("instance_url") or settings.instance_url).rstrip("/")
+
+        # 2. Dispatch create / update (har row ka ek)
+        res = frappe.make_post_request(
+            base + "/services/apexrest/erpnext/dispatch",
+            headers={
+                "Authorization": "Bearer " + token.get("access_token"),
+                "Content-Type": "application/json",
+            },
+            data=json.dumps(payload),
+        )
+
+        if res and res.get("success") and res.get("dispatchId"):
+            frappe.db.set_value(
+                "Delivery Note", doc.name,
+                {
+                    "custom_salesforce_dispatch_id": res.get("dispatchId"),
+                    "custom_salesforce_dispatch_no": res.get("dispatchNo"),
+                },
+                update_modified=False,
+            )
+            row_by_idx = {}
+            for it in doc.items:
+                row_by_idx[it.idx] = it.name
+            sent = []
+            for line in (res.get("lines") or []):
+                row_name = row_by_idx.get(line.get("idx"))
+                if row_name and line.get("dispatchId"):
+                    frappe.db.set_value(
+                        "Delivery Note Item", row_name,
+                        {
+                            "custom_salesforce_dispatch_id": line.get("dispatchId"),
+                            "custom_salesforce_dispatch_no": line.get("dispatchNo"),
+                        },
+                        update_modified=False,
+                    )
+                    sent.append({"idx": line.get("idx"), "dispatch_id": line.get("dispatchId"), "dispatch_no": line.get("dispatchNo")})
+            frappe.response["message"] = {"status": "sent", "dispatch_id": res.get("dispatchId"), "dispatch_no": res.get("dispatchNo"), "lines": sent}
+        else:
+            frappe.log_error(title="SF Dispatch manual sync failed: " + doc.name, message=str(res))
+            frappe.throw("Salesforce sync failed. Check Error Log: SF Dispatch manual sync failed: " + doc.name)
