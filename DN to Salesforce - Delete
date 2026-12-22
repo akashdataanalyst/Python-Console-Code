@@ -1,0 +1,37 @@
+# Server Script: DocType Event | Delivery Note | After Delete
+# Cancelled DN delete hone par Salesforce me wahi Dispatch delete karta hai
+# jiska ERPNext DN No = is DN ka naam. Payment jaisa koi record juda ho to Salesforce delete rok deta hai.
+# Switches: Salesforce Settings -> Sync Enabled, Only DN with Remark (test mode: marker Remarks ya Instructions me)
+# Poora code try ke andar hai: Salesforce side kuch bhi fail ho, DN delete nahi rukta.
+
+try:
+    settings = frappe.get_doc("Salesforce Settings")
+    marker = (settings.only_dn_with_remark or "").strip()
+    marker_text = (doc.remarks or "") + " " + (doc.get("instructions") or "")
+    # Draft DN kabhi Salesforce nahi gaya hota, isliye sirf cancelled DN (docstatus 2) ke delete par call
+    run_sync = bool(settings.sync_enabled) and doc.docstatus == 2 and (not marker or marker in marker_text)
+
+    if run_sync:
+        token = frappe.make_post_request(
+            settings.instance_url.rstrip("/") + "/services/oauth2/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": settings.client_id,
+                "client_secret": settings.get_password("client_secret", raise_exception=False),
+            },
+        )
+        base = (token.get("instance_url") or settings.instance_url).rstrip("/")
+
+        res = frappe.make_post_request(
+            base + "/services/apexrest/erpnext/dispatch",
+            headers={
+                "Authorization": "Bearer " + token.get("access_token"),
+                "Content-Type": "application/json",
+            },
+            data=json.dumps({"dn_no": doc.name, "action": "delete"}),
+        )
+
+        if not (res and res.get("success")):
+            frappe.log_error(title="SF Dispatch delete failed: " + doc.name, message=str(res))
+except Exception as e:
+    frappe.log_error(title="SF Dispatch delete error: " + doc.name, message=str(e))
