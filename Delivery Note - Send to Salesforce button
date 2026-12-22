@@ -1,0 +1,30 @@
+## Clint Script 
+
+frappe.ui.form.on("Delivery Note", {
+    refresh(frm) {
+        if (frm.doc.docstatus !== 1) return;
+        const synced = !!frm.doc.custom_salesforce_dispatch_id;
+        const label = synced ? __("SF ✓") : __("Send to SF");
+        const btn = frm.add_custom_button(label, () => {
+            if (synced) {
+                frappe.msgprint(__("This Delivery Note is already in Salesforce: {0}. It will not be sent again.", [frm.doc.custom_salesforce_dispatch_no || frm.doc.custom_salesforce_dispatch_id]));
+                return;
+            }
+            frappe.call({
+                method: "calco_dn_send_to_salesforce",
+                args: { dn: frm.doc.name },
+                freeze: true,
+                freeze_message: __("Sending to Salesforce...")
+            }).then(r => {
+                const m = r.message || {};
+                if (m.status === "already") {
+                    frappe.msgprint(__("This Delivery Note is already in Salesforce: {0}", [m.dispatch_no || m.dispatch_id]));
+                } else {
+                    frappe.show_alert({ message: __("Salesforce Dispatch created: {0}", [m.dispatch_no || m.dispatch_id]), indicator: "green" });
+                }
+                frm.reload_doc();
+            });
+        });
+        if (!synced && btn) btn.addClass("btn-primary");
+    }
+});
